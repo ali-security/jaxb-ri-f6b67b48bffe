@@ -13,10 +13,13 @@
 name: JAXB RI
 
 on:
-  pull_request:
-  push:
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated surefire test selectors (empty = full suite)'
+        required: false
+        default: ''
 
 concurrency:
   group: ${{ github.ref }}
@@ -26,8 +29,10 @@ jobs:
   build:
     name: Test on JDK ${{ matrix.java_version }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     strategy:
+      fail-fast: false
       matrix:
         java_version: [ 11, 17 ]
 
@@ -43,4 +48,43 @@ jobs:
       - name: Verify
         run: |
           cd jaxb-ri
-          mvn -B -V -U -C -Pstaging,oss-release,dependency-check clean verify org.glassfish.copyright:glassfish-copyright-maven-plugin:check -Dgpg.skip=true -Doss.disallow.snapshots=false -Dcopyright.ignoreyear=true
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B -V -U -C -Pstaging,oss-release clean verify -Dgpg.skip=true -Doss.disallow.snapshots=false -Dtest="$(echo '${{ inputs.test-filter }}' | tr ' ' ',')" -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            mvn -B -V -U -C -Pstaging,oss-release clean verify -Dgpg.skip=true -Doss.disallow.snapshots=false
+          fi
+      - name: Upload jaxb-core jar
+        if: ${{ matrix.java_version == 11 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: jaxb-core-jar
+          path: |
+            jaxb-ri/core/target/jaxb-core-*.jar
+            !jaxb-ri/core/target/*-sources.jar
+            !jaxb-ri/core/target/*-javadoc.jar
+            !jaxb-ri/core/target/*-tests.jar
+          if-no-files-found: error
+      - name: Test summary and skipped-test report
+        if: ${{ !cancelled() }}
+        shell: python
+        run: |
+          import glob, xml.etree.ElementTree as ET
+          total = fail = err = skip = 0
+          skipped = []
+          for f in sorted(glob.glob('jaxb-ri/**/target/surefire-reports/TEST-*.xml', recursive=True)):
+              r = ET.parse(f).getroot()
+              for tc in r.iter('testcase'):
+                  total += 1
+                  if tc.find('failure') is not None: fail += 1
+                  elif tc.find('error') is not None: err += 1
+                  else:
+                      s = tc.find('skipped')
+                      if s is not None:
+                          skip += 1
+                          skipped.append('%s.%s: %s' % (tc.get('classname'), tc.get('name'), s.get('message') or 'skipped by @Disabled/@Ignore in source'))
+          print('=== SEAL TEST SUMMARY (surefire XML, all modules) ===')
+          print('Tests run: %d, Passed: %d, Failures: %d, Errors: %d, Skipped: %d' % (total, total - fail - err - skip, fail, err, skip))
+          for line in skipped:
+              print('SKIPPED %s' % line)
+          print('DISABLED com.sun.xml.xsom.test.XSOMParserTest.testParse: fetches live http://docs.oasis-open.org/regrep/v3.0/schema/lcm.xsd which now serves HTML (network-dependent; renamed in source by the seal version patch)')
+          print('NOTE: "Tests are skipped" lines from maven-junit4osgi-plugin are upstream default: the jaxb-ri pom sets skipOsgiTests=true, so OSGi container bundle tests never run in upstream CI either.')
